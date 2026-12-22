@@ -8,6 +8,8 @@ const DEFAULT_DURATION_SECONDS = 60;
 const REVEALED_ROOM_TTL_MS = 5 * 60 * 1000;
 // Sharing the room code often suspends the app, so keep a dropped player's seat this long
 const REJOIN_GRACE_MS = 45 * 1000;
+// A host who is off sending the invite can be away for a while before the game starts
+const HOST_INVITE_GRACE_MS = 5 * 60 * 1000;
 
 const prompts = [
   // Food & Drinks
@@ -813,10 +815,11 @@ wss.on('connection', (ws) => {
       if (!player) continue;
 
       broadcast(room, { type: 'room-updated', room: publicRoom(room) });
+      const isInviting = room.status === 'waiting' && player.id === 'host';
       player.graceTimeout = setTimeout(() => {
         broadcast(room, { type: 'peer-disconnected', playerId: player.id });
         cleanupRoom(roomId);
-      }, REJOIN_GRACE_MS);
+      }, isInviting ? HOST_INVITE_GRACE_MS : REJOIN_GRACE_MS);
     }
   });
 });
