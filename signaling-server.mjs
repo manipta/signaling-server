@@ -4,6 +4,10 @@ import { WebSocketServer } from 'ws';
 const PORT = process.env.SIGNAL_PORT ? Number(process.env.SIGNAL_PORT) : 8787;
 const ROOM_TTL_MS = 10 * 60 * 1000;
 const DEFAULT_DURATION_SECONDS = 60;
+// Leaves time to compare drawings and agree on another round
+const REVEALED_ROOM_TTL_MS = 5 * 60 * 1000;
+// Sharing the room code often suspends the app, so keep a dropped player's seat this long
+const REJOIN_GRACE_MS = 45 * 1000;
 
 const prompts = [
   // Food & Drinks
@@ -598,6 +602,7 @@ function cleanupRoom(roomId) {
   if (!room) return;
   if (room.expireTimeout) clearTimeout(room.expireTimeout);
   if (room.revealTimeout) clearTimeout(room.revealTimeout);
+  room.players.forEach((player) => clearTimeout(player.graceTimeout));
   rooms.delete(roomId);
 }
 
@@ -627,7 +632,7 @@ function startGame(room) {
     room.revealTimeout = setTimeout(() => {
       room.status = 'revealed';
       broadcast(room, { type: 'force-reveal', reason: 'timer-ended' });
-      setTimeout(() => cleanupRoom(room.roomId), 15 * 1000);
+      setTimeout(() => cleanupRoom(room.roomId), REVEALED_ROOM_TTL_MS);
     }, revealIn);
   }
 }
@@ -646,7 +651,7 @@ function handleSubmitted(room, playerId) {
     room.status = 'revealed';
     if (room.revealTimeout) clearTimeout(room.revealTimeout);
     broadcast(room, { type: 'force-reveal', reason: 'both-submitted' });
-    setTimeout(() => cleanupRoom(room.roomId), 15 * 1000);
+    setTimeout(() => cleanupRoom(room.roomId), REVEALED_ROOM_TTL_MS);
   }
 }
 
@@ -669,6 +674,7 @@ wss.on('connection', (ws) => {
     }
 
     if (message.type === 'create-room') {
+      const token = crypto.randomUUID();
       let roomId = randomRoomId();
       while (rooms.has(roomId)) roomId = randomRoomId();
 
@@ -678,7 +684,7 @@ wss.on('connection', (ws) => {
         prompt: randomPrompt(),
         durationSeconds: DEFAULT_DURATION_SECONDS,
         startAt: null,
-        players: [{ id: 'host', socketId, submitted: false }],
+        players: [{ id: 'host', socketId, submitted: false, token }],
         createdAt: Date.now(),
       };
       rooms.set(roomId, room);
@@ -687,6 +693,7 @@ wss.on('connection', (ws) => {
       send(ws, {
         type: 'room-created',
         playerId: 'host',
+        token,
         room: publicRoom(room),
       });
       return;
@@ -707,16 +714,34 @@ wss.on('connection', (ws) => {
         return;
       }
 
-      room.players.push({ id: 'guest', socketId, submitted: false });
+      const token = crypto.randomUUID();
+      room.players.push({ id: 'guest', socketId, submitted: false, token });
       send(ws, {
         type: 'room-joined',
         playerId: 'guest',
+        token,
         room: publicRoom(room),
       });
       broadcast(room, {
         type: 'room-updated',
         room: publicRoom(room),
       });
+      return;
+    }
+
+    if (message.type === 'rejoin-room') {
+      const room = rooms.get(message.roomId);
+      const player =
+        message.token && room?.players.find((p) => p.token === message.token);
+      if (!player) {
+        send(ws, { type: 'rejoin-failed' });
+        return;
+      }
+      clearTimeout(player.graceTimeout);
+      player.socketId = socketId;
+      send(ws, { type: 'room-rejoined', playerId: player.id, room: publicRoom(room) });
+      broadcast(room, { type: 'room-updated', room: publicRoom(room) });
+      if (room.status === 'revealed') send(ws, { type: 'force-reveal', reason: 'rejoined' });
       return;
     }
 
@@ -787,9 +812,11 @@ wss.on('connection', (ws) => {
       const player = room.players.find((p) => p.socketId === socketId);
       if (!player) continue;
 
-      broadcast(room, { type: 'peer-disconnected', playerId: player.id });
-      cleanupRoom(roomId);
-      break;
+      broadcast(room, { type: 'room-updated', room: publicRoom(room) });
+      player.graceTimeout = setTimeout(() => {
+        broadcast(room, { type: 'peer-disconnected', playerId: player.id });
+        cleanupRoom(roomId);
+      }, REJOIN_GRACE_MS);
     }
   });
 });
